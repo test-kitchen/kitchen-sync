@@ -68,6 +68,60 @@ describe Kitchen::Transport::Sftp do
       expect { connection.upload(__FILE__, "/remote") }.to raise_error(Net::SFTP::StatusException)
     end
 
+    context "with completed SFTP requests" do
+      before do
+        allow(sftp).to receive(:lstat!).and_return(stat)
+        allow(sftp).to receive(:loop).and_yield
+        allow(sftp).to receive(:pending_requests).and_return({})
+        allow(ssh).to receive(:exec!).and_return({ "/stale" => "old" }.to_json)
+      end
+
+      def completed_request(type, code)
+        request = Net::SFTP::Request.new(sftp, type, 1)
+        allow(request).to receive(:response).and_return(Net::SFTP::Response.new(request, code: code))
+        request
+      end
+
+      it "raises when the guest refuses to remove a stale file" do
+        Dir.mktmpdir do |dir|
+          denied = completed_request(:remove, Net::SFTP::Response::FX_PERMISSION_DENIED)
+          expect(sftp).to receive(:remove).with("/remote/#{File.basename(dir)}/stale").and_return(denied)
+          expect { connection.upload(dir, "/remote") }.to raise_error(Net::SFTP::StatusException, /stale/)
+        end
+      end
+
+      it "accepts a stale file that has already disappeared" do
+        Dir.mktmpdir do |dir|
+          missing = completed_request(:remove, Net::SFTP::Response::FX_NO_SUCH_FILE)
+          expect(sftp).to receive(:remove).and_return(missing)
+          connection.upload(dir, "/remote")
+        end
+      end
+
+      it "raises when the guest refuses to create a directory" do
+        Dir.mktmpdir do |dir|
+          Dir.mkdir(File.join(dir, "sub"))
+          File.write(File.join(dir, "sub", "file"), "new")
+          denied = completed_request(:mkdir, Net::SFTP::Response::FX_PERMISSION_DENIED)
+          expect(sftp).to receive(:mkdir).and_return(denied)
+          expect { connection.upload(dir, "/remote") }.to raise_error(Net::SFTP::StatusException, /sub/)
+        end
+      end
+
+      it "accepts a directory created after the checksum scan" do
+        Dir.mktmpdir do |dir|
+          Dir.mkdir(File.join(dir, "sub"))
+          File.write(File.join(dir, "sub", "file"), "new")
+          allow(ssh).to receive(:exec!).and_return("{}")
+          existing = completed_request(:mkdir, Net::SFTP::Response::FX_FILE_ALREADY_EXISTS)
+          expect(sftp).to receive(:mkdir).and_return(existing)
+          allow(stat).to receive(:directory?).and_return(true)
+          expect(sftp).to receive(:upload).and_return(double("transfer", active?: false))
+          connection.upload(dir, "/remote")
+        end
+      end
+    end
+
     it "compares existing trees using the guest Ruby, purging stale files except in cache" do
       Dir.mktmpdir do |dir|
         files = File.join(dir, "files")

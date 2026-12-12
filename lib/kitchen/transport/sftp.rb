@@ -52,6 +52,8 @@ module Kitchen
       end
 
       class Connection < Ssh::Connection
+        MISSING = [Net::SFTP::Response::FX_NO_SUCH_FILE, Net::SFTP::Response::FX_NO_SUCH_PATH].freeze
+
         def initialize(config, options, &block)
           @config = config
           super(options, &block)
@@ -72,6 +74,7 @@ module Kitchen
           end
         ensure
           @sftp_session = nil
+          @sftp_xfers = nil
           # Make sure we can turn down the session even if closing the channels
           # fails in the middle because of a remote disconnect.
           saved_session = @session
@@ -163,16 +166,16 @@ module Kitchen
         # symlink.
         #
         # @param path [String] Remote path to check.
-        # @return [Boolean]
+        # @return [Object, nil] File attributes, or nil if the path is missing.
         def safe_stat(path)
           stat = sftp_session.lstat!(path)
           raise "#{path} is a symlink, possible security threat, bailing out" if stat.symlink?
 
-          true
+          stat
         rescue Net::SFTP::StatusException => e
-          raise unless [Net::SFTP::Response::FX_NO_SUCH_FILE, Net::SFTP::Response::FX_NO_SUCH_PATH].include?(e.code)
+          raise unless MISSING.include?(e.code)
 
-          false
+          nil
         end
 
         # Upload the checksum script if needed.
@@ -214,8 +217,9 @@ module Kitchen
             path_to_check = parts_to_check.join("/")
             next if path_to_check.empty? || checksums[path_to_check]
 
-            logger.debug("[SFTP] Creating directory #{remote}#{path_to_check}")
-            add_xfer(sftp_session.mkdir("#{remote}#{path_to_check}"))
+            path = "#{remote}#{path_to_check}"
+            logger.debug("[SFTP] Creating directory #{path}")
+            add_xfer(sftp_session.mkdir(path), path)
             checksums[path_to_check] = true
           end
           logger.debug("[SFTP] Uploading #{local}#{rel_path} to #{remote}#{rel_path}")
@@ -226,8 +230,9 @@ module Kitchen
           checksums.each do |key, value|
             # Check if the file was uploaded in #upload_file.
             if value != true
-              logger.debug("[SFTP] Removing #{remote}#{key}")
-              add_xfer(sftp_session.remove("#{remote}#{key}"))
+              path = "#{remote}#{key}"
+              logger.debug("[SFTP] Removing #{path}")
+              add_xfer(sftp_session.remove(path), path)
             end
           end
         end
@@ -236,16 +241,33 @@ module Kitchen
           @sftp_xfers ||= []
         end
 
-        def add_xfer(xfer)
-          sftp_xfers << xfer
+        def add_xfer(xfer, path = nil)
+          sftp_xfers << [xfer, path]
           sftp_loop
         end
 
         def sftp_loop(n_xfers = MAX_TRANSFERS)
           sftp_session.loop do
-            sftp_xfers.delete_if { |x| !(x.is_a?(Net::SFTP::Request) ? x.pending? : x.active?) } # Purge any completed operations, which has two different APIs for some reason
-            sftp_xfers.length > n_xfers # Run until we have fewer than max
+            @sftp_xfers, finished = sftp_xfers.partition do |xfer, _path|
+              xfer.is_a?(Net::SFTP::Request) ? xfer.pending? : xfer.active?
+            end
+            finished.each { |xfer, path| check_request!(xfer, path) if xfer.is_a?(Net::SFTP::Request) }
+            sftp_xfers.length > n_xfers
           end
+        end
+
+        def check_request!(request, path)
+          # A closed channel can leave a completed request with only an error.
+          response = request.response || request.wait.response
+          return if response.ok?
+          return if request.type == :remove && MISSING.include?(response.code)
+
+          # SFTP v3 can report a generic failure when the directory already exists.
+          if request.type == :mkdir && [Net::SFTP::Response::FX_FILE_ALREADY_EXISTS, Net::SFTP::Response::FX_FAILURE].include?(response.code)
+            return if safe_stat(path)&.directory?
+          end
+
+          raise Net::SFTP::StatusException.new(response, "#{request.type} #{path}")
         end
       end
     end
