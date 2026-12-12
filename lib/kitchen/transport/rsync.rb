@@ -103,13 +103,19 @@ module Kitchen
           agent.close if agent
         end
 
+        # rsync parses -e itself. Double a literal quote inside a quoted argument.
+        def ssh_command
+          args = ssh_args.map { |arg| "'#{arg.gsub("'", "''")}'" }
+          "ssh #{args.join(" ")}"
+        end
+
         def rsync(directories, remote)
           copy_identity
           destination = "#{session.options[:user]}@#{session.host}:#{remote}"
           flags = logger.debug? ? "-azvv" : "-az"
           success = nil
           time = Benchmark.realtime do
-            success = system("/usr/bin/rsync", "-e", "ssh #{ssh_args.join(" ")}", flags, "--delete", "--", *directories, destination)
+            success = system("/usr/bin/rsync", "-e", ssh_command, flags, "--delete", "--", *directories, destination)
           end
           logger.info(format("[rsync] Time taken to upload %s to %s: %.2f sec", directories.join(";"), destination, time))
           success
