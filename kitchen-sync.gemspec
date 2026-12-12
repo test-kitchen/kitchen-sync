@@ -12,12 +12,15 @@ Gem::Specification.new do |spec|
   spec.summary       = spec.description
   spec.homepage      = "https://github.com/coderanger/kitchen-sync"
   spec.license       = "Apache 2.0"
+  spec.required_ruby_version = ">= 4.0"
 
   spec.files         = `git ls-files`.split($INPUT_RECORD_SEPARATOR)
   spec.executables   = []
   spec.require_paths = ["lib"]
 
   spec.add_dependency "test-kitchen", ">= 1.0.0"
+  spec.add_dependency "base64"
+  spec.add_dependency "benchmark"
   spec.add_dependency "net-sftp"
 
   spec.add_development_dependency "bundler"

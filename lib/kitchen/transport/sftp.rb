@@ -17,6 +17,7 @@
 require "benchmark" unless defined?(Benchmark)
 require "digest/sha1" unless defined?(Digest::SHA1)
 require "json" unless defined?(JSON)
+require "shellwords" unless defined?(Shellwords)
 
 require "kitchen/transport/ssh"
 require "net/sftp"
@@ -27,8 +28,7 @@ module Kitchen
   module Transport
     class Sftp < Ssh
       CHECKSUMS_PATH = File.expand_path("../../kitchen-sync/checksums.rb", __dir__)
-      CHECKSUMS_HASH = Digest::SHA1.file(CHECKSUMS_PATH)
-      CHECKSUMS_REMOTE_PATH = "/tmp/checksums-#{CHECKSUMS_HASH}.rb".freeze # This won't work on Windows targets
+      CHECKSUMS_SCRIPT = File.read(CHECKSUMS_PATH).freeze
       MAX_TRANSFERS = 64
 
       default_config :ruby_path, "/opt/chef/embedded/bin/ruby"
@@ -43,20 +43,16 @@ module Kitchen
         end
       end
 
-      # Copy-pasta from Ssh#create_new_connection because I need the SFTP
-      # connection class.
-      # Tracked in https://github.com/test-kitchen/test-kitchen/pull/726
+      # Core constructs Ssh::Connection directly. SFTP also needs the guest Ruby path.
       def create_new_connection(options, &block)
-        if @connection
-          logger.debug("[SSH] shutting previous connection #{@connection}")
-          @connection.close
-        end
-
+        cleanup!
         @connection_options = options
         @connection = self.class::Connection.new(config, options, &block)
       end
 
       class Connection < Ssh::Connection
+        MISSING = [Net::SFTP::Response::FX_NO_SUCH_FILE, Net::SFTP::Response::FX_NO_SUCH_PATH].freeze
+
         def initialize(config, options, &block)
           @config = config
           super(options, &block)
@@ -65,7 +61,7 @@ module Kitchen
         # Wrap Ssh::Connection#close to also shut down the SFTP connection.
         def close
           if @sftp_session
-            logger.debug("[SFTP] closing connection to #{self}")
+            logger.debug("[SFTP] closing connection to #{hostname}")
             begin
               sftp_session.close_channel
             rescue Net::SSH::Disconnect
@@ -77,6 +73,7 @@ module Kitchen
           end
         ensure
           @sftp_session = nil
+          @sftp_xfers = nil
           # Make sure we can turn down the session even if closing the channels
           # fails in the middle because of a remote disconnect.
           saved_session = @session
@@ -90,15 +87,12 @@ module Kitchen
 
         def upload(locals, remote)
           Array(locals).each do |local|
-            full_remote = File.join(remote, File.basename(local))
-            options = {
-              recursive: File.directory?(local),
-              purge: File.basename(local) != "cache",
-            }
+            name = File.basename(local)
+            full_remote = File.join(remote, name)
             time = Benchmark.realtime do
-              sftp_upload!(local, full_remote, options)
+              sftp_upload!(local, full_remote, recursive: File.directory?(local), purge: name != "cache")
             end
-            logger.info(format("[SFTP] Time taken to upload #{local} to #{self}:#{full_remote}: %.2f sec", time))
+            logger.info(format("[SFTP] Time taken to upload %s to %s:%s: %.2f sec", local, hostname, full_remote, time))
           end
         end
 
@@ -114,9 +108,8 @@ module Kitchen
           end
           # Get checksums for existing files on the remote side.
           logger.debug("[SFTP] Slow path upload from #{local} to #{remote}")
-          copy_checksums_script!
-          checksum_cmd = "#{@config[:ruby_path]} #{CHECKSUMS_REMOTE_PATH} #{remote}"
-          logger.debug("[SFTP] Running #{checksum_cmd}")
+          # Run the bundled helper without trusting a shared file on the guest.
+          checksum_cmd = Shellwords.join([@config[:ruby_path], "-e", CHECKSUMS_SCRIPT, "--", remote])
           checksums = JSON.parse(session.exec!(checksum_cmd))
           # Sync files that have changed.
           files_to_upload(checksums, local, recursive).each do |rel_path|
@@ -171,27 +164,16 @@ module Kitchen
         # symlink.
         #
         # @param path [String] Remote path to check.
-        # @return [Boolean]
+        # @return [Object, nil] File attributes, or nil if the path is missing.
         def safe_stat(path)
           stat = sftp_session.lstat!(path)
           raise "#{path} is a symlink, possible security threat, bailing out" if stat.symlink?
 
-          true
-        rescue Net::SFTP::StatusException
-          false
-        end
+          stat
+        rescue Net::SFTP::StatusException => e
+          raise unless MISSING.include?(e.code)
 
-        # Upload the checksum script if needed.
-        #
-        # @return [void]
-        def copy_checksums_script!
-          # Fast path because upload itself is called multiple times.
-          return if @checksums_copied
-
-          # Only try to transfer the script if it isn't present. a stat takes about
-          # 1/3rd the time of the transfer, so worst case here is still okay.
-          sftp_session.upload!(CHECKSUMS_PATH, CHECKSUMS_REMOTE_PATH) unless safe_stat(CHECKSUMS_REMOTE_PATH)
-          @checksums_copied = true
+          nil
         end
 
         def files_to_upload(checksums, local, recursive)
@@ -218,10 +200,11 @@ module Kitchen
           until parts.empty?
             parts_to_check << parts.shift
             path_to_check = parts_to_check.join("/")
-            next if checksums[path_to_check]
+            next if path_to_check.empty? || checksums[path_to_check]
 
-            logger.debug("[SFTP] Creating directory #{remote}#{path_to_check}")
-            add_xfer(sftp_session.mkdir("#{remote}#{path_to_check}"))
+            path = "#{remote}#{path_to_check}"
+            logger.debug("[SFTP] Creating directory #{path}")
+            add_xfer(sftp_session.mkdir(path), path)
             checksums[path_to_check] = true
           end
           logger.debug("[SFTP] Uploading #{local}#{rel_path} to #{remote}#{rel_path}")
@@ -232,8 +215,9 @@ module Kitchen
           checksums.each do |key, value|
             # Check if the file was uploaded in #upload_file.
             if value != true
-              logger.debug("[SFTP] Removing #{remote}#{key}")
-              add_xfer(sftp_session.remove("#{remote}#{key}"))
+              path = "#{remote}#{key}"
+              logger.debug("[SFTP] Removing #{path}")
+              add_xfer(sftp_session.remove(path), path)
             end
           end
         end
@@ -242,16 +226,33 @@ module Kitchen
           @sftp_xfers ||= []
         end
 
-        def add_xfer(xfer)
-          sftp_xfers << xfer
+        def add_xfer(xfer, path = nil)
+          sftp_xfers << [xfer, path]
           sftp_loop
         end
 
         def sftp_loop(n_xfers = MAX_TRANSFERS)
           sftp_session.loop do
-            sftp_xfers.delete_if { |x| !(x.is_a?(Net::SFTP::Request) ? x.pending? : x.active?) } # Purge any completed operations, which has two different APIs for some reason
-            sftp_xfers.length > n_xfers # Run until we have fewer than max
+            @sftp_xfers, finished = sftp_xfers.partition do |xfer, _path|
+              xfer.is_a?(Net::SFTP::Request) ? xfer.pending? : xfer.active?
+            end
+            finished.each { |xfer, path| check_request!(xfer, path) if xfer.is_a?(Net::SFTP::Request) }
+            sftp_xfers.length > n_xfers
           end
+        end
+
+        def check_request!(request, path)
+          # A closed channel can leave a completed request with only an error.
+          response = request.response || request.wait.response
+          return if response.ok?
+          return if request.type == :remove && MISSING.include?(response.code)
+
+          # SFTP v3 can report a generic failure when the directory already exists.
+          if request.type == :mkdir && [Net::SFTP::Response::FX_FILE_ALREADY_EXISTS, Net::SFTP::Response::FX_FAILURE].include?(response.code)
+            return if safe_stat(path)&.directory?
+          end
+
+          raise Net::SFTP::StatusException.new(response, "#{request.type} #{path}")
         end
       end
     end

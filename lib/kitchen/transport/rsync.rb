@@ -16,6 +16,8 @@
 
 require "English"
 require "base64" unless defined?(Base64)
+require "benchmark" unless defined?(Benchmark)
+require "shellwords" unless defined?(Shellwords)
 
 require "kitchen/transport/ssh"
 require "net/ssh" unless defined?(Net::SSH)
@@ -35,15 +37,9 @@ module Kitchen
         end
       end
 
-      # Copy-pasta from Ssh#create_new_connection because I need the Rsync
-      # connection class.
-      # Tracked in https://github.com/test-kitchen/test-kitchen/pull/726
+      # Core constructs Ssh::Connection directly.
       def create_new_connection(options, &block)
-        if @connection
-          logger.debug("[SSH] shutting previous connection #{@connection}")
-          @connection.close
-        end
-
+        cleanup!
         @connection_options = options
         @connection = self.class::Connection.new(options, &block)
       end
@@ -56,30 +52,18 @@ module Kitchen
           end
 
           locals = Array(locals)
-          # We only try to sync folders for now and ignore the cache folder
-          # because we don't want to --delete that.
-          rsync_candidates = locals.select { |path| File.directory?(path) && File.basename(path) != "cache" }
-          ssh_command = "ssh #{ssh_args.join(" ")}"
-          copy_identity
-          rsync_cmd = "/usr/bin/rsync -e '#{ssh_command}' -az#{logger.level == :debug ? "vv" : ""} --delete #{rsync_candidates.join(" ")} #{@session.options[:user]}@#{@session.host}:#{remote}"
-          logger.debug("[rsync] Running rsync command: #{rsync_cmd}")
-          ret = []
-          time = Benchmark.realtime do
-            ret << system(rsync_cmd)
+          # Never run --delete against the cache.
+          directories, remaining = locals.partition do |path|
+            File.directory?(path) && File.basename(path) != "cache"
           end
-          logger.info(format("[rsync] Time taken to upload #{rsync_candidates.join(";")} to #{self}:#{remote}: %.2f sec", time))
-          unless ret.first
-            logger.warn("[rsync] rsync exited with status #{$CHILD_STATUS.exitstatus}, using SCP instead")
+          return super(locals, remote) if directories.empty?
+
+          unless rsync(directories, remote)
+            logger.warn("[rsync] rsync failed (#{$CHILD_STATUS}), using SCP instead")
             @rsync_failed = true
+            remaining = locals
           end
 
-          # Fall back to SCP
-          remaining = if @rsync_failed
-                        locals
-                      else
-                        locals - rsync_candidates
-                      end
-          logger.debug("[rsync] Using fallback to upload #{remaining.join(";")}")
           super(remaining, remote) unless remaining.empty?
         end
 
@@ -87,18 +71,14 @@ module Kitchen
         def copy_identity
           return if @copied_identity
 
-          identities = Net::SSH::Authentication::Agent.connect.identities
-          raise "No SSH identities found. Please run ssh-add." if identities.empty?
-
-          key = identities.first
-          enc_key = Base64.encode64(key.to_blob).gsub("\n", "")
-          identitiy = "ssh-rsa #{enc_key} #{key.comment}"
-          @session.exec! <<-EOT
+          key = agent_identity
+          identity = Shellwords.escape("#{key.ssh_type} #{Base64.strict_encode64(key.to_blob)}")
+          session.exec! <<-EOT
             test -e ~/.ssh || mkdir ~/.ssh
             test -e ~/.ssh/authorized_keys || touch ~/.ssh/authorized_keys
-            if ! grep -q "#{identitiy}" ~/.ssh/authorized_keys ; then
+            if ! grep -Fq #{identity} ~/.ssh/authorized_keys ; then
               chmod go-w ~ ~/.ssh ~/.ssh/authorized_keys ; \
-              echo "#{identitiy}" >> ~/.ssh/authorized_keys
+              echo #{identity} >> ~/.ssh/authorized_keys
             fi
           EOT
           @copied_identity = true
@@ -107,11 +87,38 @@ module Kitchen
         def ssh_args
           args = %w{ -o UserKnownHostsFile=/dev/null }
           args += %w{ -o StrictHostKeyChecking=no }
-          args += %w{ -o IdentitiesOnly=yes } if @options[:keys]
-          args += %W{ -o LogLevel=#{@logger.debug? ? "VERBOSE" : "ERROR"} }
-          args += %W{ -o ForwardAgent=#{options[:forward_agent] ? "yes" : "no"} } if @options.key? :forward_agent
-          Array(@options[:keys]).each { |ssh_key| args += %W{ -i #{ssh_key}} }
-          args += %W{ -p #{@session.options[:port]}}
+          args += %w{ -o IdentitiesOnly=yes } if options[:keys]
+          args += %W{ -o LogLevel=#{logger.debug? ? "VERBOSE" : "ERROR"} }
+          args += %W{ -o ForwardAgent=#{options[:forward_agent] ? "yes" : "no"} } if options.key?(:forward_agent)
+          Array(options[:keys]).each { |ssh_key| args += %W{ -i #{ssh_key}} }
+          args += %W{ -p #{session.options[:port]}}
+        end
+
+        private
+
+        def agent_identity
+          agent = Net::SSH::Authentication::Agent.connect
+          agent.identities.first || raise("No SSH identities found. Please run ssh-add.")
+        ensure
+          agent.close if agent
+        end
+
+        # rsync parses -e itself. Double a literal quote inside a quoted argument.
+        def ssh_command
+          args = ssh_args.map { |arg| "'#{arg.gsub("'", "''")}'" }
+          "ssh #{args.join(" ")}"
+        end
+
+        def rsync(directories, remote)
+          copy_identity
+          destination = "#{session.options[:user]}@#{session.host}:#{remote}"
+          flags = logger.debug? ? "-azvv" : "-az"
+          success = nil
+          time = Benchmark.realtime do
+            success = system("/usr/bin/rsync", "-e", ssh_command, flags, "--delete", "--", *directories, destination)
+          end
+          logger.info(format("[rsync] Time taken to upload %s to %s: %.2f sec", directories.join(";"), destination, time))
+          success
         end
       end
     end
