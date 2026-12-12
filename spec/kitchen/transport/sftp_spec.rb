@@ -20,16 +20,6 @@ describe Kitchen::Transport::Sftp do
     end
   end
 
-  describe "CHECKSUMS_REMOTE_PATH" do
-    it "embeds the checksums script SHA1 in the remote path" do
-      expect(described_class::CHECKSUMS_REMOTE_PATH).to match(%r{\A/tmp/checksums-[0-9a-f]{40}\.rb\z})
-    end
-
-    it "is frozen" do
-      expect(described_class::CHECKSUMS_REMOTE_PATH).to be_frozen
-    end
-  end
-
   describe "MAX_TRANSFERS" do
     it "is a positive integer" do
       expect(described_class::MAX_TRANSFERS).to be_a(Integer)
@@ -122,6 +112,22 @@ describe Kitchen::Transport::Sftp do
       end
     end
 
+    it "runs the bundled helper directly without relying on a shared guest file" do
+      Dir.mktmpdir do |dir|
+        local = File.join(dir, "guest's file")
+        File.write(local, "unchanged")
+        expect(sftp).to receive(:lstat!).with(local).once.and_return(stat)
+        allow(sftp).to receive(:loop).and_yield
+        expect(ssh).to receive(:exec!) do |command|
+          ruby, *args = Shellwords.split(command)
+          expect(ruby).to eq(transport[:ruby_path])
+          expect(args).to eq(["-e", File.read(described_class::CHECKSUMS_PATH), "--", local])
+          IO.popen([RbConfig.ruby, *args], &:read)
+        end
+        connection.upload(local, dir)
+      end
+    end
+
     it "compares existing trees using the guest Ruby, purging stale files except in cache" do
       Dir.mktmpdir do |dir|
         files = File.join(dir, "files")
@@ -136,9 +142,7 @@ describe Kitchen::Transport::Sftp do
           "/remote path/cache" => { "/cached" => "old" },
         }
         expect(ssh).to receive(:exec!).twice do |command|
-          ruby, script, path = Shellwords.split(command)
-          expect([ruby, script]).to eq([transport[:ruby_path], described_class::CHECKSUMS_REMOTE_PATH])
-          trees.fetch(path).to_json
+          trees.fetch(Shellwords.split(command).last).to_json
         end
         done = double("completed transfer", active?: false)
         expect(sftp).to receive(:upload).with(File.join(files, "changed"), "/remote path/files/changed").and_return(done)

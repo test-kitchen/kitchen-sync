@@ -28,8 +28,7 @@ module Kitchen
   module Transport
     class Sftp < Ssh
       CHECKSUMS_PATH = File.expand_path("../../kitchen-sync/checksums.rb", __dir__)
-      CHECKSUMS_HASH = Digest::SHA1.file(CHECKSUMS_PATH)
-      CHECKSUMS_REMOTE_PATH = "/tmp/checksums-#{CHECKSUMS_HASH}.rb".freeze # This won't work on Windows targets
+      CHECKSUMS_SCRIPT = File.read(CHECKSUMS_PATH).freeze
       MAX_TRANSFERS = 64
 
       default_config :ruby_path, "/opt/chef/embedded/bin/ruby"
@@ -109,9 +108,8 @@ module Kitchen
           end
           # Get checksums for existing files on the remote side.
           logger.debug("[SFTP] Slow path upload from #{local} to #{remote}")
-          copy_checksums_script!
-          checksum_cmd = Shellwords.join([@config[:ruby_path], CHECKSUMS_REMOTE_PATH, remote])
-          logger.debug("[SFTP] Running #{checksum_cmd}")
+          # Run the bundled helper without trusting a shared file on the guest.
+          checksum_cmd = Shellwords.join([@config[:ruby_path], "-e", CHECKSUMS_SCRIPT, "--", remote])
           checksums = JSON.parse(session.exec!(checksum_cmd))
           # Sync files that have changed.
           files_to_upload(checksums, local, recursive).each do |rel_path|
@@ -176,19 +174,6 @@ module Kitchen
           raise unless MISSING.include?(e.code)
 
           nil
-        end
-
-        # Upload the checksum script if needed.
-        #
-        # @return [void]
-        def copy_checksums_script!
-          # Fast path because upload itself is called multiple times.
-          return if @checksums_copied
-
-          # Only try to transfer the script if it isn't present. a stat takes about
-          # 1/3rd the time of the transfer, so worst case here is still okay.
-          sftp_session.upload!(CHECKSUMS_PATH, CHECKSUMS_REMOTE_PATH) unless safe_stat(CHECKSUMS_REMOTE_PATH)
-          @checksums_copied = true
         end
 
         def files_to_upload(checksums, local, recursive)
