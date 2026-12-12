@@ -18,6 +18,8 @@ Gem::Specification.new do |spec|
   spec.require_paths = ["lib"]
 
   spec.add_dependency "test-kitchen", ">= 1.0.0"
+  spec.add_dependency "base64"
+  spec.add_dependency "benchmark"
   spec.add_dependency "net-sftp"
 
   spec.add_development_dependency "bundler"
