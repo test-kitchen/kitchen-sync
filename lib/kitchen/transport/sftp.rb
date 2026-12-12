@@ -17,6 +17,7 @@
 require "benchmark" unless defined?(Benchmark)
 require "digest/sha1" unless defined?(Digest::SHA1)
 require "json" unless defined?(JSON)
+require "shellwords" unless defined?(Shellwords)
 
 require "kitchen/transport/ssh"
 require "net/sftp"
@@ -43,15 +44,9 @@ module Kitchen
         end
       end
 
-      # Copy-pasta from Ssh#create_new_connection because I need the SFTP
-      # connection class.
-      # Tracked in https://github.com/test-kitchen/test-kitchen/pull/726
+      # Core constructs Ssh::Connection directly. SFTP also needs the guest Ruby path.
       def create_new_connection(options, &block)
-        if @connection
-          logger.debug("[SSH] shutting previous connection #{@connection}")
-          @connection.close
-        end
-
+        cleanup!
         @connection_options = options
         @connection = self.class::Connection.new(config, options, &block)
       end
@@ -65,7 +60,7 @@ module Kitchen
         # Wrap Ssh::Connection#close to also shut down the SFTP connection.
         def close
           if @sftp_session
-            logger.debug("[SFTP] closing connection to #{self}")
+            logger.debug("[SFTP] closing connection to #{hostname}")
             begin
               sftp_session.close_channel
             rescue Net::SSH::Disconnect
@@ -90,15 +85,12 @@ module Kitchen
 
         def upload(locals, remote)
           Array(locals).each do |local|
-            full_remote = File.join(remote, File.basename(local))
-            options = {
-              recursive: File.directory?(local),
-              purge: File.basename(local) != "cache",
-            }
+            name = File.basename(local)
+            full_remote = File.join(remote, name)
             time = Benchmark.realtime do
-              sftp_upload!(local, full_remote, options)
+              sftp_upload!(local, full_remote, recursive: File.directory?(local), purge: name != "cache")
             end
-            logger.info(format("[SFTP] Time taken to upload #{local} to #{self}:#{full_remote}: %.2f sec", time))
+            logger.info(format("[SFTP] Time taken to upload %s to %s:%s: %.2f sec", local, hostname, full_remote, time))
           end
         end
 
@@ -115,7 +107,7 @@ module Kitchen
           # Get checksums for existing files on the remote side.
           logger.debug("[SFTP] Slow path upload from #{local} to #{remote}")
           copy_checksums_script!
-          checksum_cmd = "#{@config[:ruby_path]} #{CHECKSUMS_REMOTE_PATH} #{remote}"
+          checksum_cmd = Shellwords.join([@config[:ruby_path], CHECKSUMS_REMOTE_PATH, remote])
           logger.debug("[SFTP] Running #{checksum_cmd}")
           checksums = JSON.parse(session.exec!(checksum_cmd))
           # Sync files that have changed.
@@ -177,7 +169,9 @@ module Kitchen
           raise "#{path} is a symlink, possible security threat, bailing out" if stat.symlink?
 
           true
-        rescue Net::SFTP::StatusException
+        rescue Net::SFTP::StatusException => e
+          raise unless [Net::SFTP::Response::FX_NO_SUCH_FILE, Net::SFTP::Response::FX_NO_SUCH_PATH].include?(e.code)
+
           false
         end
 
@@ -218,7 +212,7 @@ module Kitchen
           until parts.empty?
             parts_to_check << parts.shift
             path_to_check = parts_to_check.join("/")
-            next if checksums[path_to_check]
+            next if path_to_check.empty? || checksums[path_to_check]
 
             logger.debug("[SFTP] Creating directory #{remote}#{path_to_check}")
             add_xfer(sftp_session.mkdir("#{remote}#{path_to_check}"))
