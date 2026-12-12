@@ -12,6 +12,7 @@ Gem::Specification.new do |spec|
   spec.summary       = spec.description
   spec.homepage      = "https://github.com/coderanger/kitchen-sync"
   spec.license       = "Apache 2.0"
+  spec.required_ruby_version = ">= 4.0"
 
   spec.files         = `git ls-files`.split($INPUT_RECORD_SEPARATOR)
   spec.executables   = []

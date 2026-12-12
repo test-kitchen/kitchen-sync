@@ -9,7 +9,11 @@ most of which are faster than the default, thus speeding up your test runs.
 Quick Start
 -----------
 
-Run `chef gem install kitchen-sync` and then set your transport to `sftp`:
+The host running Test Kitchen requires Ruby 4.0 or later. The SFTP checksum
+helper can use an older Ruby on the guest.
+
+Run `gem install kitchen-sync` with the Ruby that runs Test Kitchen and set
+your transport to `sftp`:
 
 ```yaml
 transport:
