@@ -16,3 +16,14 @@ jobs:
   lint:
     uses: ./.github/workflows/lint.yml
     secrets: inherit
+
+  final:
+    if: ${{ always() }}
+    needs: [lint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require each CI stage to pass
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          test "$LINT_RESULT" = success
